@@ -111,6 +111,7 @@ export async function importCustomers(csv: string) {
         byMobile.set(key, { id: '', phone: data.phone });
       }
     }
+    
     // The old implementation awaited every database write in sequence. Bounded parallel batches
     // reduce 2,000 round trips from minutes to a small number of network waits.
     for (let i = 0; i < writes.length; i += 40) {
