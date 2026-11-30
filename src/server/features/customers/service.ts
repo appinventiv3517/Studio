@@ -73,6 +73,8 @@ export async function importCustomers(csv: string) {
     const res: ImportResult = { added: 0, updated: 0, errors: [] };
     const seen = new Set<string>();
     const everyone = await db.customer.findMany({ select: { id: true, phone: true } });
+    const byMobile = new Map(everyone.map((customer) => [customer.phone.replace(/\D/g, '').slice(-10), customer]));
+    const writes: Array<() => Promise<'added' | 'updated'>> = [];
 
     for (let n = 1; n < rows.length; n++) {
       const r = rows[n];
@@ -92,17 +94,28 @@ export async function importCustomers(csv: string) {
       if (seen.has(key)) { res.errors.push(`Row ${line}: mobile ${data.phone} appears twice in the file`); continue; }
       seen.add(key);
       // Same mobile number as a saved client: update that client. A new number: add a new client.
-      const existing = everyone.find((o) => sameNumber(o.phone, data.phone));
+      const existing = byMobile.get(key);
       if (existing) {
         // Only fill in what the file provides, so blank cells never wipe saved details.
         const patch = Object.fromEntries(Object.entries(data).filter(([k, val]) => k !== 'phone' && (k === 'name' || (val !== null && val !== undefined && val !== ''))));
-        await db.customer.update({ where: { id: existing.id }, data: { ...patch, active: true } });
-        res.updated++;
+        writes.push(async () => {
+          await db.customer.update({ where: { id: existing.id }, data: { ...patch, active: true } });
+          return 'updated';
+        });
       } else {
-        const made = await db.customer.create({ data });
-        everyone.push({ id: made.id, phone: made.phone });
-        res.added++;
+        writes.push(async () => {
+          await db.customer.create({ data });
+          return 'added';
+        });
+        // Reserve the number so equivalent entries later in the same file are not treated as new.
+        byMobile.set(key, { id: '', phone: data.phone });
       }
+    }
+    // The old implementation awaited every database write in sequence. Bounded parallel batches
+    // reduce 2,000 round trips from minutes to a small number of network waits.
+    for (let i = 0; i < writes.length; i += 40) {
+      const outcomes = await Promise.all(writes.slice(i, i + 40).map((write) => write()));
+      for (const outcome of outcomes) res[outcome]++;
     }
     revalidatePath('/customers');
     return res;
